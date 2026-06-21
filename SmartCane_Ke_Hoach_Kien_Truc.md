@@ -10,7 +10,7 @@ Hệ thống được chia làm **3 mặt phẳng (planes)**:
 
 1. **Control & Business plane** (Spring Boot): quản lý người dùng, rẫy mía, hoạt động canh tác, giá thị trường, thông báo. Dữ liệu cần nhất quán → ưu tiên transaction + Outbox + Saga.
 2. **Data/Telemetry plane** (Spring Boot + Space-Based): nuốt dữ liệu cảm biến và lượt đọc realtime với throughput cao, tải biến động mạnh (mùa thu hoạch, cảnh báo bão) → Space-Based Architecture để bỏ nút thắt database.
-3. **Intelligence plane** (Python): Agentic AI làm "kỹ sư nông nghiệp ảo" — vừa hỏi đáp (reactive), vừa tự chủ động cảnh báo (proactive), vừa chẩn đoán bệnh qua ảnh.
+3. **Intelligence plane** (Python): một **AI Agent Service** dạng *modular monolith* làm "kỹ sư nông nghiệp ảo", với 3 chế độ dùng chung lõi — hỏi đáp (reactive), tự cảnh báo (proactive), chẩn đoán ảnh (diagnostic). Riêng phần **chạy model thị giác** tách thành **Vision Inference Service** (GPU) vì lý do hạ tầng, không phải logic (xem mục 5.3).
 
 Nguyên tắc xuyên suốt: **event-driven** (Kafka là xương sống), **polyglot persistence** (mỗi loại dữ liệu một loại kho phù hợp), **offline-first** cho người dùng vùng sóng yếu.
 
@@ -30,7 +30,8 @@ Mỗi service sở hữu database riêng (database-per-service), giao tiếp đ�
 | **Market Service** | Spring Boot | Crawl giá mía/đường, lịch sử giá, định giá theo độ Brix | PostgreSQL |
 | **Telemetry Service** | Spring Boot (Space-Based) | Nuốt dữ liệu cảm biến qua MQTT, phát hiện bất thường, phục vụ dashboard realtime | TimescaleDB + Hazelcast |
 | **Device Service** | Spring Boot | Đăng ký/quản lý thiết bị IoT, provisioning, OTA, trạng thái online/offline | PostgreSQL |
-| **AI Agent Service** | Python (FastAPI) | RAG, agent loop, chẩn đoán ảnh, sinh khuyến nghị | PostgreSQL + pgvector / Qdrant |
+| **AI Agent Service** | Python (FastAPI) | *Modular monolith* 3 mode (reactive / proactive / diagnostic): RAG, agent loop, điều phối chẩn đoán, sinh khuyến nghị | PostgreSQL + pgvector / Qdrant |
+| **Vision Inference Service** | Python (TorchServe / Triton) | Phục vụ model thị giác chẩn đoán bệnh; **tách riêng vì cần GPU** + scale độc lập. *Chỉ dựng khi tự host model*; nếu dùng API multimodal thì bỏ service này | MinIO/S3 (weights) + model registry |
 | **Notification Service** | Spring Boot | Gửi SMS / Zalo ZNS / Push / Email, dedup, retry | PostgreSQL + Redis |
 | **Config & Discovery** | Spring Cloud Config + Eureka/Consul | Cấu hình tập trung, service registry | — |
 
@@ -181,28 +182,30 @@ Provisioning (cấp danh tính + chứng chỉ TLS cho mỗi thiết bị), **OT
 ### 5.1. Kiến trúc tổng thể (Python / FastAPI)
 
 ```
-                         ┌──────────────────────────────┐
-   Câu hỏi nông dân ────►│        AGENT ORCHESTRATOR     │
-   Sự kiện (Kafka)  ────►│    (LangGraph / state machine)│
-                         │  Perceive → Reason → Act → Observe (loop)
-                         └───────┬──────────────┬─────────┘
-                                 │              │
-                  ┌──────────────▼───┐   ┌──────▼─────────────┐
-                  │   RAG Retriever   │   │   TOOLS (function   │
-                  │  (pgvector/Qdrant)│   │   calling)          │
-                  │  cẩm nang, quy     │   │  - get_weather()    │
-                  │  trình kỹ thuật    │   │  - get_plot_history()│
-                  └───────────────────┘   │  - get_growth_stage()│
-                                          │  - get_sensor_data() │
-                  ┌───────────────────┐   │  - get_market_price()│
-                  │  Vision Model      │   │  - search_knowledge()│
-                  │  (phân loại bệnh   │   │  - send_recommend()  │
-                  │   từ ảnh lá)       │   └──────────────────────┘
-                  └───────────────────┘
-                                 │
+┌──────────── AI Agent Service · modular monolith (1 deploy) ─────────────┐
+│  Câu hỏi nông dân ─►┐                                                    │
+│  Sự kiện Kafka    ─►┤  AGENT ORCHESTRATOR (LangGraph / state machine)    │
+│  Ảnh lá bệnh      ─►┘  Perceive → Reason → Act → Observe (loop)          │
+│                          │                                               │
+│  3 MODE dùng chung lõi:  Reactive · Proactive · Diagnostic               │
+│                          │                                               │
+│  LÕI DÙNG CHUNG:                                                         │
+│   • RAG Retriever (pgvector / Qdrant) — cẩm nang, quy trình kỹ thuật     │
+│   • Tools: get_weather, get_plot_history, get_growth_stage,             │
+│            get_sensor_data, get_market_price, search_knowledge,         │
+│            send_recommendation                                          │
+│   • Memory: ngắn hạn (hội thoại) + dài hạn (per-rẫy, sở thích)          │
+└───────────────────────────────┬──────────────────────────────────────────┘
+                                 │ mode Diagnostic gọi qua gRPC / REST
                                  ▼
-                          [Memory: ngắn hạn (hội thoại) + dài hạn (per-rẫy, sở thích)]
+              ┌──────────────────────────────────────────────┐
+              │  Vision Inference Service (GPU · TÁCH RIÊNG)   │
+              │  TorchServe / Triton · model bệnh mía          │
+              │  scale riêng · scale-to-zero khi rảnh          │
+              └──────────────────────────────────────────────┘
 ```
+
+> Lưu ý đường cắt: model thị giác **không** nằm trong AI Agent Service — nó là service GPU riêng, gọi qua mạng. Lý do đầy đủ ở mục 5.3.
 
 ### 5.2. RAG — trả lời chính xác, có dẫn nguồn
 
@@ -211,11 +214,24 @@ Provisioning (cấp danh tính + chứng chỉ TLS cho mỗi thiết bị), **OT
 3. Khi hỏi "lá mía đốm vàng xịt thuốc gì" → retrieve đúng đoạn → LLM tổng hợp câu trả lời **kèm trích dẫn nguồn**.
 4. **Guardrail:** nếu độ tin cậy thấp hoặc bệnh nghiêm trọng → AI nói rõ "không chắc" và **đề xuất liên hệ cán bộ khuyến nông**. Đây là yêu cầu an toàn bắt buộc — tư vấn sai thuốc gây hại thật.
 
-### 5.3. Ba dạng Agent
+### 5.3. Ba *chế độ* (mode) — một service, và đường cắt khi tách
 
-1. **Reactive Agent (hỏi–đáp):** chatbot trong app, dùng RAG + tool để tư vấn theo ngữ cảnh rẫy cụ thể.
-2. **Proactive / Autonomous Agent (điểm nhấn):** chạy theo lịch + trigger sự kiện. Đọc dự báo thời tiết ngày mai + lịch sử bón phân → tự gửi: *"Ngày mai mưa lớn, chú Ba khoan bón phân đợt 2 kẻo trôi phân."* Vòng lặp: lắng nghe event thời tiết (Kafka) → suy luận → gọi `send_recommendation()`.
-3. **Diagnostic Agent (thị giác):** nông dân chụp ảnh lá bệnh → model phân loại bệnh (CNN fine-tune hoặc multimodal LLM) → ghép RAG ra phác đồ xử lý → ghi vào nhật ký rẫy.
+Đây **không phải 3 microservice riêng**. Đó là 3 chế độ hành vi của **cùng một** AI Agent Service (modular monolith), dùng chung LLM + RAG + tools + memory, chỉ khác **điểm kích hoạt** và mục tiêu:
+
+1. **Reactive (hỏi–đáp):** kích hoạt khi nông dân hỏi (đồng bộ, qua API). Dùng RAG + tool để tư vấn theo ngữ cảnh rẫy cụ thể.
+2. **Proactive / Autonomous (điểm nhấn):** kích hoạt khi có sự kiện hoặc tới lịch (bất đồng bộ, nghe event Kafka + cron). Đọc dự báo thời tiết ngày mai + lịch sử bón phân → tự gửi: *"Ngày mai mưa lớn, chú Ba khoan bón phân đợt 2 kẻo trôi phân."*
+3. **Diagnostic (thị giác):** kích hoạt khi nông dân chụp ảnh lá. Mode này **điều phối**: gọi model thị giác, ghép RAG ra phác đồ xử lý, ghi nhật ký rẫy.
+
+**Đường cắt đúng khi "tách":** thứ tách ra **không phải** mode Diagnostic, mà là phần **chạy model thị giác** → **Vision Inference Service** riêng. Lý do là hạ tầng, không phải logic:
+
+- Model thị giác cần **GPU**, chat thì không → để chung là đốt tiền GPU hoặc làm nghẽn inference.
+- Weights + torch/CUDA làm image phình GB → build/deploy chậm.
+- Tải nhận ảnh bùng theo đợt, scale khác hẳn chat.
+- Người ta dùng server chuyên dụng (**TorchServe / Triton / BentoML / KServe / Ray Serve**) vốn đã *là* service riêng, thường **scale-to-zero** khi rảnh để khỏi tốn GPU.
+
+**Ngoại lệ — khi KHÔNG cần tách:** nếu không tự host mà gọi **API multimodal có sẵn** để chẩn đoán, thì Diagnostic chỉ là một route gọi API ngoài, nằm gọn trong AI Agent Service, không có GPU để quản. Khuyến nghị: **giai đoạn đầu dùng cách này** cho nhẹ; chỉ dựng Vision Inference Service khi cần model fine-tune riêng trên ảnh bệnh mía địa phương để tăng độ chính xác.
+
+> Tóm lại: **một** AI Agent Service (3 mode dùng chung lõi) **+ một** Vision Inference Service (GPU). Không phải 3 service AI rời rạc.
 
 ### 5.4. Bộ nhớ & an toàn
 
@@ -233,18 +249,46 @@ Provisioning (cấp danh tính + chứng chỉ TLS cho mỗi thiết bị), **OT
 
 ---
 
-## 7. Hạ tầng, DevOps, Observability, Security
+## 7. Triển khai (Deployment), Hạ tầng, DevOps & Security
+
+### 7.1. Triển khai theo giai đoạn (đừng K8s ngày đầu)
+
+- **Giai đoạn 1 — `docker-compose` trên 1 VM** (vd AWS EC2): mọi service đóng gói Docker, chạy trên một máy. Rẻ, đơn giản, deploy trong vài phút — đủ cho pilot vài chục bà con. DB/Kafka có thể chạy container hoặc dùng bản managed nhỏ.
+- **Giai đoạn 2 — Kubernetes** (EKS / GKE) khi thật sự cần: scale độc lập từng service, **GPU node pool** cho vision, auto-scale telemetry lúc spike, rolling deploy, tự phục hồi (self-healing).
+
+> Nguyên tắc: deploy nhẹ trước, nặng sau. K8s trả giá bằng độ phức tạp vận hành — chỉ "mua" khi đã có nhu cầu thật.
+
+### 7.2. Topology mục tiêu (giai đoạn 2) — thứ gì chạy ở đâu
+
+Ranh giới quan trọng nhất: **stateless ở trong cluster, stateful đẩy ra managed services.**
+
+- **Trong K8s cluster (stateless, scale ngang dễ):**
+  - *General node pool:* các Spring Boot service, AI Agent Service, API Gateway. Auto-scale bằng HPA (theo CPU hoặc độ sâu hàng đợi MQTT/Kafka).
+  - *GPU node pool (riêng, có taint):* Vision Inference Service. **Scale-to-zero** khi không có ảnh để chẩn đoán → khỏi đốt tiền GPU.
+  - Telemetry PU (Space-Based): deploy dạng Deployment/StatefulSet, các pod Hazelcast tự discover qua headless service để lập in-memory grid; auto-scale theo tải.
+- **Managed services (stateful — đừng tự host với team nhỏ):** Kafka → **MSK / Confluent**, Postgres/PostGIS → **RDS**, Redis → **ElastiCache**, MQTT/EMQX có thể dùng bản cloud. Đổi tiền lấy thời gian, tránh vá Postgres lúc 2 giờ sáng.
+- **Frontend:** React build ra file tĩnh → **CDN (S3 + CloudFront)**, không chạy trong cluster. App mobile đi qua store + **OTA update** (CodePush / EAS) để vá nhanh.
+- **Lai phần cứng (đặc thù IoT):** LoRaWAN gateway + cảm biến là thiết bị vật lý ngoài đồng, **không "deploy" như container**. Chỉ phần mềm hứng chúng (EMQX, ChirpStack) chạy trên cloud; firmware thiết bị cập nhật qua **OTA** do Device Service quản.
+
+### 7.3. CI/CD & migration
+
+- Mỗi service một pipeline **GitHub Actions**: build → test → quét bảo mật → đóng Docker image → đẩy registry (ECR) → rollout (có rollback).
+- **DB migration** (Flyway/Liquibase cho Spring, Alembic cho Python) chạy *trong* pipeline trước khi service mới lên — không sửa schema bằng tay.
+- Môi trường tách bạch: dev → staging → prod (namespace hoặc cluster riêng).
+
+### 7.4. Bảng hạ tầng & công cụ
 
 | Hạng mục | Lựa chọn |
 |---|---|
 | Đóng gói | **Docker**; mỗi service một image |
-| Điều phối | **Docker Compose** (giai đoạn đầu) → **Kubernetes** (khi scale) |
-| CI/CD | **GitHub Actions** → build, test, scan, deploy |
-| Event backbone | **Kafka** (+ Schema Registry để versioning event) |
+| Điều phối | **Docker Compose** (GĐ1) → **Kubernetes** + GPU node pool (GĐ2) |
+| CI/CD | **GitHub Actions** → build, test, scan, deploy + migration |
+| Event backbone | **Kafka / MSK** (+ Schema Registry để versioning event) |
 | CDC | **Debezium** (cho Outbox) |
+| Vision serving | **TorchServe / Triton / BentoML / KServe**, scale-to-zero |
 | Observability | **Prometheus + Grafana** (metrics), **OpenTelemetry + Jaeger** (tracing), **Loki/ELK** (logs) |
 | Security | **Keycloak** (OAuth2/OIDC), TLS mọi nơi, **Vault** (secrets), chứng chỉ riêng cho thiết bị IoT |
-| Cloud | AWS EC2/EKS hoặc tương đương; MinIO/S3 cho object |
+| Cloud | AWS EC2 (GĐ1) / EKS (GĐ2); managed RDS, MSK, ElastiCache; MinIO/S3 cho object; CloudFront cho web |
 
 **Resilience bắt buộc:** circuit breaker (Resilience4j), retry + backoff, idempotency consumer, dead-letter queue cho event lỗi.
 
@@ -271,17 +315,19 @@ Provisioning (cấp danh tính + chứng chỉ TLS cho mỗi thiết bị), **OT
 - Hồ sơ rẫy mía + lịch chăm sóc chuẩn + giá thị trường.
 - Dựng **Kafka + Outbox + Debezium** ngay từ đầu (đừng để sau mới gắn — rất khó retrofit).
 - Mobile app offline-first cơ bản; web admin cho HTX.
+- **Deploy:** `docker-compose` trên 1 VM (EC2), DB/Redis managed nhỏ.
 
 ### Giai đoạn 2 — Trí tuệ (trọng tâm Agentic AI)
-- AI Service: RAG hỏi–đáp bệnh cây + Proactive Agent cảnh báo thời tiết/bón phân.
-- Diagnostic Agent qua ảnh.
+- AI Agent Service (modular monolith): RAG hỏi–đáp bệnh cây + Proactive Agent cảnh báo thời tiết/bón phân.
+- Mode **Diagnostic**: giai đoạn này gọi **API multimodal** cho nhẹ (chưa cần GPU).
 - Bộ guardrails + tập eval + human-in-the-loop.
 
-### Giai đoạn 3 — IoT thật & quy mô
+### Giai đoạn 3 — IoT thật, model riêng & quy mô
 - Telemetry + Device Service, MQTT/EMQX, LoRaWAN/ChirpStack, TimescaleDB.
 - Áp **Space-Based Architecture** cho đường telemetry + dashboard realtime.
 - Tích hợp Brix/độ ẩm cho HTX lớn; chuyển dần data dự báo → data cảm biến (Strangler Fig).
-- Chuyển sang Kubernetes, hoàn thiện observability & auto-scaling.
+- Tách **Vision Inference Service** (GPU) khi cần model fine-tune riêng cho bệnh mía địa phương.
+- **Deploy:** chuyển sang Kubernetes — general pool (stateless) + **GPU node pool** (scale-to-zero), managed services cho stateful, hoàn thiện observability & auto-scaling.
 
 ---
 
@@ -289,17 +335,20 @@ Provisioning (cấp danh tính + chứng chỉ TLS cho mỗi thiết bị), **OT
 
 - **Frontend:** ReactJS (web admin/HTX) + React Native hoặc Flutter (mobile nông dân, offline-first).
 - **Backend nghiệp vụ:** Spring Boot (Spring Cloud Gateway, Config, Resilience4j), PostgreSQL/PostGIS.
-- **AI:** Python + FastAPI, LangGraph (agent), pgvector/Qdrant, model thị giác cho chẩn đoán bệnh.
+- **AI:** Python + FastAPI, LangGraph (agent), pgvector/Qdrant. Model thị giác phục vụ qua **TorchServe/Triton** (Vision Inference Service, GPU) **hoặc** API multimodal ở giai đoạn đầu.
 - **Realtime/Load:** Hazelcast (Space-Based), TimescaleDB, Redis.
 - **Event & tích hợp:** Kafka + Schema Registry, Debezium (Outbox CDC).
 - **IoT:** EMQX (MQTT), ChirpStack (LoRaWAN), Sparkplug B, ESP32/RaspberryPi + solar.
-- **Hạ tầng:** Docker → Kubernetes, GitHub Actions, Keycloak, Vault, Prometheus/Grafana, OpenTelemetry/Jaeger, MinIO/S3.
+- **Hạ tầng:** Docker → Kubernetes (general + **GPU node pool**), GitHub Actions, managed services (RDS, MSK, ElastiCache), CDN (S3+CloudFront) cho web, Keycloak, Vault, Prometheus/Grafana, OpenTelemetry/Jaeger, MinIO/S3.
 
 ---
 
 ## 11. Rủi ro & lưu ý chốt
 
 - **Đừng over-engineer ở Giai đoạn 1:** Space-Based + K8s chỉ thực sự cần khi có tải/telemetry thật. Nhưng **phải** dựng Outbox + Kafka sớm vì khó thêm sau.
-- **An toàn tư vấn nông nghiệp:** AI luôn dẫn nguồn, biết nói "không chắc", có đường escalate tới cán bộ khuyến nông.
+- **Tách đúng đường cắt:** chỉ tách **Vision Inference Service** (model serving, GPU) ra khỏi AI Agent Service; gộp 3 mode reactive/proactive/diagnostic trong **một** modular monolith. Đừng tách thành 3 service AI rời rạc — tách vì hạ tầng, không vì "cho đẹp".
+- **Deploy nhẹ trước:** GĐ1 dùng `docker-compose` trên 1 VM; chỉ lên K8s khi cần scale/GPU/rolling deploy. Stateful (Kafka/Postgres/Redis/MQTT) ưu tiên **managed** để team nhỏ khỏi gánh ops.
+- **Độ chính xác đến từ RAG + guardrail + eval, không từ topology:** tách hay gộp service không làm AI trả lời đúng hơn. Đầu tư vào nguồn tài liệu chuẩn, grounding/dẫn nguồn, ngưỡng tin cậy, bộ eval và vòng phản hồi của nông dân/cán bộ.
+- **An toàn tư vấn nông nghiệp:** AI luôn dẫn nguồn, biết nói "không chắc", có đường escalate tới cán bộ khuyến nông; human-in-the-loop cho quyết định rủi ro cao.
 - **Kết nối vùng sâu:** thiết kế xoay quanh giả định "mạng chập chờn", không phải "mạng luôn có".
-- **Chi phí:** LoRaWAN + solar + edge giúp giảm rào cản phần cứng; cho phép HTX dùng chung gateway.
+- **Chi phí:** LoRaWAN + solar + edge giúp giảm rào cản phần cứng; cho phép HTX dùng chung gateway. GPU đắt → ưu tiên API multimodal trước, scale-to-zero sau.
